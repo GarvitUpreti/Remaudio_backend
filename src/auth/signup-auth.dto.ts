@@ -1,17 +1,17 @@
-import { IsEmail, IsOptional, IsString } from "class-validator";
+import { IsEmail, IsNotEmpty, IsOptional, IsString, MinLength } from "class-validator";
 
 export class signupAuthDto{
 
     @IsEmail()
     email : string
 
-    @IsOptional()
     @IsString()
-    name?: string; // Name is optional and must be a string
+    @IsNotEmpty()
+    name: string;
 
-    @IsOptional()
     @IsString()
-    password?: string; // Password is optional and must be a string; 
+    @MinLength(6)
+    password: string;
     
     @IsString()
     @IsOptional()

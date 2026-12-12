@@ -28,7 +28,7 @@ import { MultiplayModule } from './multiplay/multiplay.module';
       url: process.env.DATABASE_URL, // ✅ Use Supabase connection string
       synchronize: true,
       autoLoadEntities: true,
-      logging: true,
+      logging: process.env.NODE_ENV !== 'production', // don't log every query (and its params) in prod
       retryAttempts: 3,
       ssl: {
         rejectUnauthorized: false, // ✅ Required for Supabase

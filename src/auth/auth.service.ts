@@ -1,8 +1,19 @@
 import { BadRequestException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { UserService } from 'src/user/user.service';
 import * as bcrypt from 'bcrypt';
+import { createHash, randomUUID, timingSafeEqual } from 'crypto';
+
+// Refresh tokens are long random-ish JWTs, so a fast hash is right here.
+// (bcrypt is wrong for them: it ignores input past 72 bytes, and every JWT for a user
+// shares its first 72 bytes, so any old token would match.)
+const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
+const tokenMatches = (token: string, hash: string) => {
+    const a = Buffer.from(hashToken(token));
+    const b = Buffer.from(hash);
+    return a.length === b.length && timingSafeEqual(a, b);
+};
 import { JwtService } from '@nestjs/jwt';
-import { ConfigModule, ConfigService } from '@nestjs/config';
+import { ConfigService } from '@nestjs/config';
 import { GoogleAuthDto } from './dto/google-auth.dto';
 import { GoogleCompleteSignupDto } from './dto/google-complete.signup.dto';
 import { OAuth2Client } from 'google-auth-library';
@@ -34,34 +45,48 @@ export class AuthService {
             {
                 secret: this.configService.get<string>('JWT_REFRESH_SECRET'),
                 expiresIn: this.configService.get<string>('JWT_REFRESH_EXPIRATION') || '15d',
+                jwtid: randomUUID(), // unique per token, so rotation always invalidates the previous one
             }
         );
     }
 
     async signIn(email : string , Password : string): Promise<{ access_token: string , refresh_token: string }>{
-        const user = await this.userService.findByEmail(email);
-        if (!user) {
-          throw new UnauthorizedException('User does not exist');
+        // Same message for unknown email and wrong password, so emails can't be probed.
+        const user = await this.userService.findByEmailWithPassword(email);
+        if (!user || !(await bcrypt.compare(Password, user.password))) {
+            throw new UnauthorizedException('Invalid email or password');
         }
-        
-        const isPasswordValid = await bcrypt.compare(Password, user.password);
-        if (!isPasswordValid) {
-            console.log("Password not matched");
-            throw new UnauthorizedException('Invalid credentials');
-        }
+        return this.issueTokens(user);
+    }
 
-        // ✅ Use helper methods for consistent token creation
+    // Creates both tokens and stores the refresh token's hash (one valid refresh token per user).
+    private async issueTokens(user: { id: number; email: string }) {
         const access_token = this.createAccessToken(user);
         const refresh_token = this.createRefreshToken(user);
+        await this.userService.updateRefreshToken(user.id, hashToken(refresh_token));
+        return { access_token, refresh_token };
+    }
 
-        // Store hashed refresh token in database
-        const hashedRefreshToken = await bcrypt.hash(refresh_token, 10);
-        await this.userService.updateRefreshToken(user.id, hashedRefreshToken);
+    async logout(userId: number) {
+        await this.userService.updateRefreshToken(userId, null);
+    }
 
-        return {
-            access_token,
-            refresh_token,
-        };
+    // Verifies a Google ID token and returns its payload; rejects unverified emails.
+    private async verifyGoogleToken(token: string) {
+        let payload;
+        try {
+            const ticket = await this.oauthClient.verifyIdToken({
+                idToken: token,
+                audience: this.configService.get<string>('GOOGLE_CLIENT_ID'),
+            });
+            payload = ticket.getPayload();
+        } catch {
+            throw new UnauthorizedException('Invalid Google token');
+        }
+        if (!payload?.email || !payload.email_verified) {
+            throw new UnauthorizedException('Google account email is not verified');
+        }
+        return payload;
     }
 
     async signUp(dto: signupAuthDto): Promise<{ access_token: string , refresh_token: string }>{
@@ -75,120 +100,49 @@ export class AuthService {
             profilePic : dto.profilePic
         });
 
-        // ✅ Use helper methods for consistent token creation
-        const access_token = this.createAccessToken(user);
-        const refresh_token = this.createRefreshToken(user);
-
-        // Store hashed refresh token in database
-        const hashedRefreshToken = await bcrypt.hash(refresh_token, 10);
-        await this.userService.updateRefreshToken(user.id, hashedRefreshToken);
-
-        return { access_token, refresh_token };
+        return this.issueTokens(user);
     }
 
-    // ✅ Fixed refresh method with token rotation
+    // Refresh with rotation: the old refresh token stops working once used.
     async refresh(token: string): Promise<{ access_token: string, refresh_token: string }> {
+        let payload;
         try {
-            const payload = this.jwtService.verify(token, {
+            payload = this.jwtService.verify(token, {
                 secret: this.configService.get('JWT_REFRESH_SECRET'),
             });
-      
-            const user = await this.userService.findById(payload.sub);
-            if (!user || !user.refreshToken) {
-                throw new UnauthorizedException('Refresh token invalid');
-            }
-      
-            const tokenMatch = await bcrypt.compare(token, user.refreshToken);
-            if (!tokenMatch) {
-                throw new UnauthorizedException('Refresh token mismatch');
-            }
-
-            // ✅ Create new tokens (token rotation for security)
-            const access_token = this.createAccessToken(user);
-            const refresh_token = this.createRefreshToken(user);
-
-            // ✅ Update refresh token in database
-            const hashedRefreshToken = await bcrypt.hash(refresh_token, 10);
-            await this.userService.updateRefreshToken(user.id, hashedRefreshToken);
-      
-            return { 
-                access_token,
-                refresh_token // ✅ Return new refresh token
-            };
-        } catch (err) {
+        } catch {
             throw new UnauthorizedException('Invalid refresh token');
         }
+
+        const user = await this.userService.findByIdWithRefreshToken(payload.sub);
+        if (!user?.refreshToken || !tokenMatches(token, user.refreshToken)) {
+            throw new UnauthorizedException('Invalid refresh token');
+        }
+        return this.issueTokens(user);
     }
 
     async handleGoogle(dto: GoogleAuthDto): Promise<{ access_token: string, refresh_token: string }> {
-        try {
-            const ticket = await this.oauthClient.verifyIdToken({
-                idToken: dto.token,
-                audience: process.env.GOOGLE_CLIENT_ID,
-            });
-            const payload = ticket.getPayload();
-
-            const user = await this.userService.findByEmail(payload.email);
-            if (!user) {
-                console.log(`[Google Signin] New user detected: ${payload.email}`);
-                throw new UnauthorizedException('User does not exist');
-            }
-
-            // ✅ Use helper methods for consistent token creation
-            const access_token = this.createAccessToken(user);
-            const refresh_token = this.createRefreshToken(user);
-
-            // Store hashed refresh token in database
-            const hashedRefreshToken = await bcrypt.hash(refresh_token, 10);
-            await this.userService.updateRefreshToken(user.id, hashedRefreshToken);
-
-            return { access_token, refresh_token };
-            
-        } catch(err) {
-            console.error("Google Auth Error:", err);
-            throw new UnauthorizedException("Invalid Google token");
+        const payload = await this.verifyGoogleToken(dto.token);
+        const user = await this.userService.findByEmail(payload.email);
+        if (!user) {
+            throw new UnauthorizedException('User does not exist');
         }
+        return this.issueTokens(user);
     }
 
     async completeGoogleSignup(dto: GoogleCompleteSignupDto): Promise<{ access_token: string, refresh_token: string }> {
-        try {
-            const ticket = await this.oauthClient.verifyIdToken({
-                idToken: dto.token,
-                audience: process.env.GOOGLE_CLIENT_ID,
-            });
-            const payload = ticket.getPayload();
-            
-            const existing = await this.userService.findByEmail(payload.email);
-            if (existing) throw new BadRequestException('User already exists');
-
-            console.log('Creating user:', {
-                email: payload.email,
-                picture: payload.picture,
-                googleId: payload.sub,
-                name: dto.name
-            });
-            
-            const user = await this.userService.create({
-                email: payload.email,
-                googleId: payload.sub,
-                name: dto.name,
-                password: dto.password,
-                profilePic : payload.picture
-            });
-
-            // ✅ Use helper methods for consistent token creation
-            const access_token = this.createAccessToken(user);
-            const refresh_token = this.createRefreshToken(user);
-
-            // Store hashed refresh token in database
-            const hashedRefreshToken = await bcrypt.hash(refresh_token, 10);
-            await this.userService.updateRefreshToken(user.id, hashedRefreshToken);
-
-            return { access_token, refresh_token };
-            
-        } catch(err) {
-            console.error("Google Signup Error:", err);
-            throw new UnauthorizedException("Invalid Google token");
+        const payload = await this.verifyGoogleToken(dto.token);
+        if (await this.userService.findByEmail(payload.email)) {
+            throw new BadRequestException('User already exists');
         }
-    } 
+
+        const user = await this.userService.create({
+            email: payload.email,
+            googleId: payload.sub,
+            name: dto.name,
+            password: dto.password,
+            profilePic: payload.picture,
+        });
+        return this.issueTokens(user);
+    }
 }

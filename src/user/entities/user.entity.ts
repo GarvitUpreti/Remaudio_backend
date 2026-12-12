@@ -7,7 +7,8 @@ export class User {
     @PrimaryGeneratedColumn()
     id: number;
 
-    @Column({ nullable: true })
+    // select: false keeps secrets out of every query result unless explicitly selected.
+    @Column({ nullable: true, select: false })
     refreshToken: string
 
     @Column()
@@ -22,7 +23,7 @@ export class User {
     @Column({ nullable: true })
     updatedAt: Date;
 
-    @Column()
+    @Column({ select: false })
     password: string;
 
     @CreateDateColumn()
@@ -35,7 +36,7 @@ export class User {
     isGoogleUser: boolean;
 
     @Column({ nullable: true })
-    profilePic: string = "D:\remaudio v2\remaudio\src\default_user.png";
+    profilePic: string;
 
     @OneToMany(() => Playlist, playlist => playlist.user,{
         cascade: ['remove'], // Add cascade remove

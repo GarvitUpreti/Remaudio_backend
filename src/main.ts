@@ -3,12 +3,16 @@ import { AppModule } from './app.module';
 import { json, urlencoded } from 'express';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { IoAdapter } from '@nestjs/platform-socket.io';
+import { ValidationPipe } from '@nestjs/common';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
 
   // ✅ Enable WebSocket support
   app.useWebSocketAdapter(new IoAdapter(app));
+
+  // Enforce the class-validator rules on every DTO; strip fields a DTO doesn't declare.
+  app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
 
   // ✅ Improved CORS setup using NestJS built-in method
   app.enableCors({

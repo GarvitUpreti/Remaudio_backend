@@ -1,65 +1,40 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete, UseInterceptors, UploadedFile, BadRequestException, HttpCode, HttpStatus } from '@nestjs/common';
+import { Controller, Get, Post, Body, Patch, Param, Delete, UseInterceptors, UploadedFile, BadRequestException, HttpCode, HttpStatus, ParseIntPipe } from '@nestjs/common';
 import { SongsService } from './songs.service';
 import { UpdateSongDto } from './dto/update-song.dto';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { Public } from 'src/auth/public.decorator';
+import { UserId } from 'src/auth/user-id.decorator';
 
+// All routes need a logged-in user; songs are only visible/changeable by their owner.
 @Controller('songs')
 export class SongsController {
-  constructor(private readonly songsService: SongsService) { }
+  constructor(private readonly songsService: SongsService) {}
 
-  @Public()
   @Post('upload')
   @HttpCode(HttpStatus.CREATED)
-  @UseInterceptors(
-    FileInterceptor('audio', {
-      limits: { 
-        fileSize: 100 * 1024 * 1024, // 100MB
-      },
-    }),
-  )
-  async uploadFile(@UploadedFile() file: Express.Multer.File) {
-    // ✅ Only basic null check - service handles everything else
-    if (!file) {
-      throw new BadRequestException('No file uploaded');
-    }
-
-    // ✅ Delegate everything to service
-    return await this.songsService.create(file);
+  @UseInterceptors(FileInterceptor('audio', { limits: { fileSize: 100 * 1024 * 1024 } }))
+  uploadFile(@UploadedFile() file: Express.Multer.File, @UserId() userId: number) {
+    if (!file) throw new BadRequestException('No file uploaded');
+    return this.songsService.create(file, userId);
   }
 
-
-  @Get('user/:Uid')
-  @Public()
-  findByUserID(@Param('Uid') Uid: string) {
-    return this.songsService.findByUserID(+Uid);
-  }
-
-  @Get()
-  @Public()
-  findAll() {
-    return this.songsService.findAll();
+  @Get('me')
+  findMine(@UserId() userId: number) {
+    return this.songsService.findByUserID(userId);
   }
 
   @Get(':id')
-  findByID(@Param('id') id: string) {
-    return this.songsService.findById(+id);
+  findByID(@Param('id', ParseIntPipe) id: number, @UserId() userId: number) {
+    return this.songsService.findOwned(id, userId);
   }
 
-  @Get(':name')
-  findByName(@Param('name') name: string) {
-    return this.songsService.findByName(name);
-  }
-
-  @Public()
   @Patch(':id')
-  updateById(@Param('id') id: string, @Body() updateSongDto: UpdateSongDto) {
-    return this.songsService.update(+id, updateSongDto);
+  updateById(@Param('id', ParseIntPipe) id: number, @Body() updateSongDto: UpdateSongDto, @UserId() userId: number) {
+    return this.songsService.update(id, updateSongDto, userId);
   }
 
-  @Public()
   @Delete(':id')
-  removeById(@Param('id') id: string) {
-    return this.songsService.removeById(+id);
+  @HttpCode(HttpStatus.NO_CONTENT)
+  removeById(@Param('id', ParseIntPipe) id: number, @UserId() userId: number) {
+    return this.songsService.removeById(id, userId);
   }
 }

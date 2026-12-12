@@ -6,6 +6,7 @@ import {
   PayloadTooLargeException,
   Logger,
   NotFoundException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -50,7 +51,7 @@ export class SongsService {
     private readonly cloudinaryService: CloudinaryService,
   ) { }
 
-  async create(file: Express.Multer.File) {
+  async create(file: Express.Multer.File, userId: number) {
     this.logger.log('='.repeat(60));
     this.logger.log('🎵 Starting song upload process');
     this.logger.log('='.repeat(60));
@@ -143,6 +144,7 @@ export class SongsService {
       song.cloudinary_public_id = cloudinaryResult.public_id;
       song.duration = this.formatDuration(cloudinaryResult.duration);
       song.coverImgURL = null;
+      song.user = { id: userId } as any; // owner, from the JWT
 
       this.logger.log(`📝 Song name: ${song.name}`);
       this.logger.log(`👤 Artist: ${song.artist}`);
@@ -249,72 +251,38 @@ export class SongsService {
   }
 
 
-  findAll() {
-    return this.songRepository.find({ relations: ['playlists', 'user'] });
+  findByUserID(userId: number) {
+    return this.songRepository.find({ where: { user: { id: userId } }, relations: ['playlists'] });
   }
 
-  findByUserID(Uid: number) {
-    return this.songRepository.find({ where: { user: { id: Uid } }, relations: ['playlists', 'user'] });
-  }
-
-  async findById(id: number) {
+  // The song if it exists and belongs to userId; 404 / 403 otherwise.
+  async findOwned(id: number, userId: number) {
     const song = await this.songRepository.findOne({ where: { id }, relations: ['playlists', 'user'] });
-    if (!song) {
-      throw new BadRequestException('Song not found');
-    }
+    if (!song) throw new NotFoundException(`Song with ID ${id} not found`);
+    if (song.user?.id !== userId) throw new ForbiddenException('You can only change your own songs');
+    delete song.user; // owner details aren't part of the response
     return song;
   }
 
-  async findByName(name: string) {
-    const song = await this.songRepository.findOne({ where: { name }, relations: ['playlists', 'user'] });
-    if (!song) {
-      throw new BadRequestException('Song not found');
-    }
-    return song;
+  async update(id: number, updateSongDto: UpdateSongDto, userId: number) {
+    const song = await this.findOwned(id, userId);
+    if (updateSongDto.name !== undefined) song.name = updateSongDto.name;
+    if (updateSongDto.artist !== undefined) song.artist = updateSongDto.artist;
+    return this.songRepository.save(song);
   }
 
-  async update(id: number, updateSongDto: UpdateSongDto) {
-    const song = await this.songRepository.findOne({ where: { id }, relations: ['playlists', 'user'] });
+  async removeById(id: number, userId: number) {
+    const song = await this.findOwned(id, userId);
 
-    if (!song) {
-      throw new NotFoundException(`Song with ID ${id} not found`);
-    }
-
-    if (updateSongDto.name !== undefined) {
-      song.name = updateSongDto.name;
-    }
-
-    if (updateSongDto.artist !== undefined) {
-      song.artist = updateSongDto.artist;
-    }
-
-    song.updatedAt = new Date();
-    return await this.songRepository.save(song);
-  }
-
-  async removeById(id: number) {
-    const song = await this.songRepository.findOne({ where: { id } });
-
-    if (!song) {
-      throw new Error('Song not found');
-    }
-
-    // ✅ Delete from Cloudinary
     if (song.cloudinary_public_id) {
       try {
         await this.cloudinaryService.deleteAudio(song.cloudinary_public_id);
-        console.log(`Successfully deleted from Cloudinary: ${song.cloudinary_public_id}`);
       } catch (err) {
-        console.error(`Error deleting from Cloudinary:`, err);
-        // Continue with database deletion even if Cloudinary fails
+        // The DB row is the source of truth; an orphaned Cloudinary file is only wasted storage.
+        this.logger.error(`Cloudinary delete failed for ${song.cloudinary_public_id}: ${err.message}`);
       }
     }
 
-    // ❌ Remove all local file deletion logic - no more local files
-    // if (song.filePath) { ... }
-
-    // ✅ Remove from database
     await this.songRepository.remove(song);
-    console.log(`Song deleted: ${song.name}`);
   }
 }

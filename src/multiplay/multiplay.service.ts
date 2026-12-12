@@ -2,221 +2,81 @@
 import { Injectable } from '@nestjs/common';
 import { Socket, Server } from 'socket.io';
 
-interface RoomInfo {
-  hostSocketId: string;
-  followers: Set<string>;
-  createdAt: Date;
-  lastActivity: Date;
-}
+const MAX_FOLLOWERS = 10;
+const HOST_GRACE_MS = 30_000; // how long a room survives a host disconnect (reconnects, page blips)
 
-interface NetworkStats {
-  connectionTime: Date;
-  lastPingTime: number;
-  avgRtt: number;
-  rttHistory: number[];
-  messageCount: number;
+interface Room {
+  hostClientId: string; // stable per page load, survives socket reconnects
+  hostSocketId: string | null; // null while the host is reconnecting
+  followers: Set<string>;
+  state: any; // last playback state from the host, replayed to joiners
+  closeTimer?: NodeJS.Timeout;
 }
 
 @Injectable()
 export class MultiplayService {
-  private rooms: Map<string, RoomInfo> = new Map();
-  private socketToRoom: Map<string, string> = new Map();
-  private networkStats: Map<string, NetworkStats> = new Map(); // ⭐ NEW
+  private rooms = new Map<string, Room>();
+  private socketToRoom = new Map<string, string>();
 
-  constructor() {
-    // Clean up inactive rooms every 5 minutes
-    setInterval(() => {
-      this.cleanupInactiveRooms();
-    }, 5 * 60 * 1000);
-  }
-
-  // ⭐ NEW: Track connection for network analysis
-  trackConnection(socketId: string) {
-    this.networkStats.set(socketId, {
-      connectionTime: new Date(),
-      lastPingTime: 0,
-      avgRtt: 0,
-      rttHistory: [],
-      messageCount: 0
-    });
-  }
-
-  // ⭐ NEW: Update network statistics
-  updateNetworkStats(socketId: string, clientTimestamp: number) {
-    const stats = this.networkStats.get(socketId);
-    if (!stats) return;
-
-    const now = Date.now();
-    stats.lastPingTime = now;
-    stats.messageCount++;
-    
-    // Don't calculate RTT here - that's done on client side
-    // This is just for server-side monitoring
-  }
-
-  // ⭐ NEW: Get network statistics
-  getNetworkStats(socketId: string): NetworkStats | null {
-    return this.networkStats.get(socketId) || null;
-  }
-
-  createOrJoinRoom(roomId: string, role: 'host' | 'follower', client: Socket): string {
-    const socketId = client.id;
+  join(roomId: string, role: 'host' | 'follower', clientId: string, client: Socket): string {
+    let room = this.rooms.get(roomId);
 
     if (role === 'host') {
-      // Host creating the room
-      if (this.rooms.has(roomId)) {
-        return 'Room already exists with different host';
-      }
-
-      this.rooms.set(roomId, {
-        hostSocketId: socketId,
-        followers: new Set(),
-        createdAt: new Date(),
-        lastActivity: new Date(),
-      });
-
-      console.log(`✅ Room ${roomId} created by host ${socketId}`);
-
-    } else {
-      // Follower joining
-      const room = this.rooms.get(roomId);
+      if (room && room.hostClientId !== clientId) return 'Room already exists with different host';
       if (!room) {
-        return 'Room not found - check room ID or wait for host to create it';
+        room = { hostClientId: clientId, hostSocketId: null, followers: new Set(), state: null };
+        this.rooms.set(roomId, room);
       }
-
-      // Check room capacity (optional)
-      if (room.followers.size >= 10) { // Max 10 followers per room
-        return 'Room is full - maximum 10 followers allowed';
-      }
-
-      room.followers.add(socketId);
-      room.lastActivity = new Date();
-      console.log(`✅ Follower ${socketId} joined room ${roomId} (${room.followers.size} total followers)`);
+      clearTimeout(room.closeTimer); // host came back within the grace period
+      room.hostSocketId = client.id;
+    } else {
+      if (!room) return 'Room not found - check room ID or wait for host to create it';
+      if (room.followers.size >= MAX_FOLLOWERS) return `Room is full - maximum ${MAX_FOLLOWERS} followers allowed`;
+      room.followers.add(client.id);
+      if (room.state) client.emit('sync_state', room.state);
     }
 
     client.join(roomId);
-    this.socketToRoom.set(socketId, roomId);
-
+    this.socketToRoom.set(client.id, roomId);
     return 'joined';
   }
 
-  forwardEvent(roomId: string, senderId: string, data: any, server: Server): boolean {
-    const room = this.rooms.get(roomId);
-    if (!room) {
-      console.log(`❌ Room ${roomId} not found for forwarding event`);
-      return false;
-    }
-
-    // Only host is allowed to forward events
-    if (room.hostSocketId !== senderId) {
-      console.log(`❌ Non-host ${senderId} tried to send event to room ${roomId}`);
-      return false;
-    }
-
-    // Update room activity
-    room.lastActivity = new Date();
-
-    console.log(`📤 Forwarding event [${data.action}] from host ${senderId} to ${room.followers.size} followers in room ${roomId}`);
-
-    // Forward to all followers with high-precision timestamp
-    const forwardTimestamp = Date.now();
-    room.followers.forEach(followerId => {
-      server.to(followerId).emit('sync_event', {
-        ...data,
-        serverForwardTime: forwardTimestamp
-      });
-    });
-
+  // Only the host may publish; the room comes from the server's own mapping, not the payload.
+  publishState(client: Socket, state: any): boolean {
+    const roomId = this.socketToRoom.get(client.id);
+    const room = roomId && this.rooms.get(roomId);
+    if (!room || room.hostSocketId !== client.id) return false;
+    room.state = state;
+    client.to(roomId).emit('sync_state', state);
     return true;
   }
 
-  handleDisconnect(client: Socket, server: Server) {
-    const socketId = client.id;
-    const roomId = this.socketToRoom.get(socketId);
-
-    // Clean up network stats
-    this.networkStats.delete(socketId);
-
+  leave(client: Socket, server: Server, graceful: boolean) {
+    const roomId = this.socketToRoom.get(client.id);
     if (!roomId) return;
+    this.socketToRoom.delete(client.id);
+    client.leave(roomId);
 
     const room = this.rooms.get(roomId);
     if (!room) return;
 
-    if (room.hostSocketId === socketId) {
-      // Host disconnected — destroy the room
-      console.log(`💥 Host ${socketId} disconnected, destroying room ${roomId}`);
-      
-      room.followers.forEach(followerId => {
-        server.to(followerId).emit('room_closed', { 
-          reason: 'Host disconnected',
-          timestamp: Date.now()
-        });
-      });
-
-      // Clean up all followers from tracking
-      room.followers.forEach(followerId => {
-        this.socketToRoom.delete(followerId);
-        this.networkStats.delete(followerId);
-      });
-
-      this.rooms.delete(roomId);
-    } else {
-      // Follower disconnected
-      console.log(`👋 Follower ${socketId} disconnected from room ${roomId}`);
-      room.followers.delete(socketId);
+    if (room.hostSocketId !== client.id) {
+      room.followers.delete(client.id);
+      return;
     }
 
-    this.socketToRoom.delete(socketId);
+    room.hostSocketId = null;
+    if (graceful) this.close(roomId, server, 'Host left the room');
+    else room.closeTimer = setTimeout(() => this.close(roomId, server, 'Host disconnected'), HOST_GRACE_MS);
   }
 
-  // ⭐ NEW: Clean up inactive rooms
-  private cleanupInactiveRooms() {
-    const now = new Date();
-    const INACTIVE_THRESHOLD = 30 * 60 * 1000; // 30 minutes
-
-    this.rooms.forEach((room, roomId) => {
-      if (now.getTime() - room.lastActivity.getTime() > INACTIVE_THRESHOLD) {
-        console.log(`🧹 Cleaning up inactive room ${roomId}`);
-        this.rooms.delete(roomId);
-        
-        // Clean up associated sockets
-        this.socketToRoom.forEach((mappedRoomId, socketId) => {
-          if (mappedRoomId === roomId) {
-            this.socketToRoom.delete(socketId);
-            this.networkStats.delete(socketId);
-          }
-        });
-      }
-    });
-  }
-
-  // Enhanced room info with more details
-  getRoomInfo(roomId: string) {
+  private close(roomId: string, server: Server, reason: string) {
     const room = this.rooms.get(roomId);
-    if (!room) return null;
-
-    return {
-      roomId,
-      hostSocketId: room.hostSocketId,
-      followerCount: room.followers.size,
-      maxFollowers: 10,
-      createdAt: room.createdAt,
-      lastActivity: room.lastActivity,
-      isActive: true
-    };
-  }
-
-  // Get server statistics for monitoring
-  getServerStats() {
-    return {
-      totalRooms: this.rooms.size,
-      totalConnections: this.socketToRoom.size,
-      rooms: Array.from(this.rooms.entries()).map(([roomId, room]) => ({
-        roomId,
-        followers: room.followers.size,
-        createdAt: room.createdAt,
-        lastActivity: room.lastActivity
-      }))
-    };
+    if (!room) return;
+    clearTimeout(room.closeTimer);
+    room.followers.forEach((id) => this.socketToRoom.delete(id));
+    this.rooms.delete(roomId);
+    server.to(roomId).emit('room_closed', { reason });
+    server.in(roomId).socketsLeave(roomId);
   }
 }
