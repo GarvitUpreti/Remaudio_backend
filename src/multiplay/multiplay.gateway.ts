@@ -52,6 +52,11 @@ export class MultiplayGateway implements OnGatewayDisconnect {
     }
   }
 
+  @SubscribeMessage('member_status')
+  handleMemberStatus(@MessageBody() data: any, @ConnectedSocket() client: Socket) {
+    this.multiplayService.setStalled(client, this.server, data?.stalled === true);
+  }
+
   @SubscribeMessage('leave_room')
   handleLeaveRoom(@ConnectedSocket() client: Socket) {
     this.multiplayService.leave(client, this.server, true);

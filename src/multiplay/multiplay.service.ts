@@ -9,6 +9,7 @@ interface Room {
   hostClientId: string; // stable per page load, survives socket reconnects
   hostSocketId: string | null; // null while the host is reconnecting
   followers: Set<string>;
+  stalled: Set<string>; // followers that can't play right now (ad, buffering); the host waits for them
   state: any; // last playback state from the host, replayed to joiners
   closeTimer?: NodeJS.Timeout;
 }
@@ -24,11 +25,12 @@ export class MultiplayService {
     if (role === 'host') {
       if (room && room.hostClientId !== clientId) return 'Room already exists with different host';
       if (!room) {
-        room = { hostClientId: clientId, hostSocketId: null, followers: new Set(), state: null };
+        room = { hostClientId: clientId, hostSocketId: null, followers: new Set(), stalled: new Set(), state: null };
         this.rooms.set(roomId, room);
       }
       clearTimeout(room.closeTimer); // host came back within the grace period
       room.hostSocketId = client.id;
+      client.emit('room_waiting', { count: room.stalled.size });
     } else {
       if (!room) return 'Room not found - check room ID or wait for host to create it';
       if (room.followers.size >= MAX_FOLLOWERS) return `Room is full - maximum ${MAX_FOLLOWERS} followers allowed`;
@@ -51,6 +53,22 @@ export class MultiplayService {
     return true;
   }
 
+  // A follower reports whether it's stalled; the host hears how many it's waiting for.
+  setStalled(client: Socket, server: Server, stalled: boolean) {
+    const roomId = this.socketToRoom.get(client.id);
+    const room = roomId && this.rooms.get(roomId);
+    if (!room || !room.followers.has(client.id)) return;
+    const changed = stalled ? !room.stalled.has(client.id) : room.stalled.has(client.id);
+    if (!changed) return;
+    if (stalled) room.stalled.add(client.id);
+    else room.stalled.delete(client.id);
+    this.notifyHost(room, server);
+  }
+
+  private notifyHost(room: Room, server: Server) {
+    if (room.hostSocketId) server.to(room.hostSocketId).emit('room_waiting', { count: room.stalled.size });
+  }
+
   leave(client: Socket, server: Server, graceful: boolean) {
     const roomId = this.socketToRoom.get(client.id);
     if (!roomId) return;
@@ -62,6 +80,7 @@ export class MultiplayService {
 
     if (room.hostSocketId !== client.id) {
       room.followers.delete(client.id);
+      if (room.stalled.delete(client.id)) this.notifyHost(room, server);
       return;
     }
 
